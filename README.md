@@ -80,9 +80,24 @@ export PATH=/Users/$USER/Library/Android/sdk/platform-tools:$PATH
 
 ## Library Release
 
-* Bump version number, e.g. `npm version patch`
-* `git push --follow-tags`
-* `.github/workflows/release.yaml` action will take it from there
+From an up-to-date, committed `master`:
+
+* `make release` (or `make release BUMP=minor` / `BUMP=major`)
+
+This runs the tests, then `npm version` (commits the bumped version and creates
+the `vX.Y.Z` tag) and `git push --follow-tags`. Pushing the tag runs the
+`.github/workflows/release.yaml` action, which creates the GitHub release and
+moves the `vX.Y.X` tag to the new version.
+
+Apps depend on the moving minor-version tag, so they get new patch releases
+without changing `package.json`:
+
+`"hesperian-mobile": "git+https://github.com/hesperianit/hesperian-mobile.git#v5.3.X"`
+
+To pick up a new release, update the apps' `package-lock.json` files with
+`make update-hesperian-mobile` in the development workspace
+(hesperian-mobile-development). A minor or major release also needs the apps'
+`package.json` changed to the new `vX.Y.X` tag.
 
 ## Addition Information
 
@@ -116,18 +131,6 @@ This would I think mean Mobile device support:
 * iOS 9.2 and greater
 
 ##
-
-# hesperian-mobile build
-
-Currently manual:
-
-* Update the version in [package.json](package.json). Use semantic versioning `x.y.z`
-* Create a new [release](https://github.com/hesperianit/hesperian-mobile/releases) tag `vx.y.z`
-
-Consumers should specify package dependency by git tag:
-
-`"hesperian-mobile": "git://github.com/hesperianit/hesperian-mobile.git#vx.y.x"`
-
 
 # Local Development
 
