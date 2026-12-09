@@ -27,9 +27,23 @@ html {
    text-size-adjust: 100%;
 }
 
+/* Ethiopic script (Amharic, Tigrinya). iOS 18 and earlier only ship Kefa Regular
+   and don't synthesize bold, so <strong> was invisible there. The unicode-range
+   limits this face to Ethiopic characters; other text still uses Helvetica. */
+@font-face {
+  font-family: "Noto Sans Ethiopic";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/NotoSansEthiopic-Variable.woff2") format("woff2");
+  unicode-range: U+030E, U+1200-1399, U+2D80-2DDE, U+AB01-AB2E,
+    U+1E7E0-1E7FE;
+}
+
 html.md body,
 html.ios body {
-  font-family: Helvetica, Helvetica Neue, Arial, sans-serif;
+  font-family: "Noto Sans Ethiopic", Helvetica, Helvetica Neue, Arial,
+    sans-serif;
 }
 
 .statusbar-overlay {
@@ -94,6 +108,9 @@ html.supports-dynamic-text {
 
 html.supports-dynamic-text.device-ios body {
   font: -apple-system-body;
+  /* The shorthand also sets the system font family; keep it for non-Ethiopic text
+     but put the Ethiopic face first (see @font-face above). */
+  font-family: "Noto Sans Ethiopic", -apple-system, system-ui, sans-serif;
 }
 
 body {
