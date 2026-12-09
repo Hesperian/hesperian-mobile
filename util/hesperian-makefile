@@ -33,12 +33,15 @@ CD_BUILDDIR= cd ${BUILDDIR}; fnm use v22.17.0
 
 CURRENT_DIR=$(shell pwd)
 
-.PHONY: build clean bundle watch dist help site web config cordova-check cordova-clean cordova-patch-ios setup-keystore cleanup-keystore op-signin version check-links
+.PHONY: build clean bundle watch dist help site web config cordova-check cordova-clean cordova-patch-ios setup-keystore cleanup-keystore op-signin version check-links app app-ios app-android _app-ios _app-android cordova-build-ios cordova-build-android _cordova-build-ios _cordova-build-android
 
 help:
 	@echo "Common make targets:"
 	@echo "\tmake watch\t\t vite watch build in the dist directory"
 	@echo "\tmake build\t\t full cordova release build created in ./output"
+	@echo "\tmake app\t\t iOS + Android release builds (one failing does not stop the other)"
+	@echo "\tmake app-ios\t\t iOS release build only"
+	@echo "\tmake app-android\t Android release build only"
 	@echo "\tmake app-android-debug\t build Android debug APK (no code signing required)"
 	@echo "\tmake ios-sync\t\t sync bundle to iOS for manual Xcode builds"
 	@echo "\tmake extract_apk\t extract universal APK from AAB for emulator testing"
@@ -105,9 +108,17 @@ cleanup-keystore:
 		echo "Cleaned up temporary keystore"; \
 	fi
 
-cordova-build-android: dist setup-keystore
-	@$(OP_RUN) bash -c 'cd ${BUILDDIR} && cordova build android --device --release --verbose -- --password="$$CORDOVA_SIGNING_PASSPHRASE" --storePassword="$$CORDOVA_SIGNING_PASSPHRASE"' || ($(MAKE) cleanup-keystore && exit 1)
+# Per-platform release builds. The _-prefixed targets skip `dist` so that `app`
+# can bundle once and then build each platform in its own sub-make.
+cordova-build-android: dist _cordova-build-android
+cordova-build-ios: dist _cordova-build-ios
+
+_cordova-build-android: setup-keystore
+	@$(OP_RUN) bash -c 'cd ${BUILDDIR} && fnm use v22.17.0 && cordova build android --device --release --verbose -- --password="$$CORDOVA_SIGNING_PASSPHRASE" --storePassword="$$CORDOVA_SIGNING_PASSPHRASE"' || ($(MAKE) cleanup-keystore && exit 1)
 	@$(MAKE) cleanup-keystore
+
+_cordova-build-ios: cordova-patch-ios
+	cd ${BUILDDIR} && fnm use v22.17.0 && cordova build ios --device --release --verbose
 
 cordova-build-android-debug: dist
 	@echo "Building Android debug AAB (no code signing required)..."
@@ -115,13 +126,29 @@ cordova-build-android-debug: dist
 	@rm -f ${BUILDDIR}/platforms/android/release-signing.properties
 	cd ${BUILDDIR} && cordova build android --debug --verbose -- --packageType=bundle
 
-cordova-build: dist setup-keystore cordova-patch-ios
-	@$(OP_RUN) bash -c 'cd ${BUILDDIR} && fnm use v22.17.0 && cordova build --device --release --verbose -- --password="$$CORDOVA_SIGNING_PASSPHRASE" --storePassword="$$CORDOVA_SIGNING_PASSPHRASE"' || ($(MAKE) cleanup-keystore && exit 1)
-	@$(MAKE) cleanup-keystore
+# Build both platforms. A failure in one does not stop the other; the target
+# still exits non-zero (and names the failed platforms) if either failed.
+app: op-signin dist
+	@failed=""; \
+	$(MAKE) _app-ios || failed="$$failed ios"; \
+	$(MAKE) _app-android || failed="$$failed android"; \
+	if [ -n "$$failed" ]; then echo "❌ App build failed for:$$failed"; exit 1; fi; \
+	echo "✅ App build succeeded for: ios android"
 
-app: op-signin cordova-build
+app-ios: op-signin dist _app-ios
+app-android: op-signin dist _app-android
+
+# Remove the previous output first so a failed build can't leave a stale artifact behind.
+_app-ios:
 	mkdir -p ${OUTPUT_DIR}
+	rm -f ${OUTPUT_DIR}/${OUTPUT_NAME}.ipa
+	$(MAKE) _cordova-build-ios
 	cp ${BUILDDIR}/platforms/ios/build/*/*.ipa ${OUTPUT_DIR}/${OUTPUT_NAME}.ipa
+
+_app-android:
+	mkdir -p ${OUTPUT_DIR}
+	rm -f ${OUTPUT_DIR}/${OUTPUT_NAME}.aab ${OUTPUT_DIR}/debug/${OUTPUT_NAME}-release.apk
+	$(MAKE) _cordova-build-android
 	cp ${BUILDDIR}/platforms/android/app/build/outputs/bundle/release/*.aab ${OUTPUT_DIR}/${OUTPUT_NAME}.aab
 	$(MAKE) extract_apk
 
