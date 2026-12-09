@@ -2,7 +2,7 @@
 
 A javascript library for Hesperian's mobile applications.
 
-Hesperian Mobile applications are html/javascript applications packaged as mobile applications via [Cordova](https://cordova.apache.org/). See the [Hesperian Mobile Example Application](https://github.com/hesperianit/hesperian-mobile-example) for a sample.
+Hesperian Mobile applications are html/javascript applications packaged as mobile applications via [Cordova](https://cordova.apache.org/). See the [Hesperian Mobile Example Application](https://github.com/Hesperian/hesperian-mobile-example) for a sample.
 
 ## Features
 
@@ -92,7 +92,7 @@ moves the `vX.Y.X` tag to the new version.
 Apps depend on the moving minor-version tag, so they get new patch releases
 without changing `package.json`:
 
-`"hesperian-mobile": "git+https://github.com/hesperianit/hesperian-mobile.git#v5.3.X"`
+`"hesperian-mobile": "git+https://github.com/Hesperian/hesperian-mobile.git#v5.3.X"`
 
 To pick up a new release, update the apps' `package-lock.json` files with
 `make update-hesperian-mobile` in the development workspace
