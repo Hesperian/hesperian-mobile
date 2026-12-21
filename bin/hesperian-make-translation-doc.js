@@ -5,8 +5,12 @@
     Run from an app directory (e.g. hesperian-mobile-SafeBirth/).
     Reads:  app-config.json
             www/locales/{lang}/*.html  (default: en)
+            www/locales/{lang}/resources/countries/*-organizations.json (if present)
             www/img/
     Writes: {lang}_{NAME}-v{VERSION}.docx in the current directory.
+
+    Link text is blue and underlined; notes for authors (link targets,
+    [Accordion], "Search terms:", file names) are highlighted in magenta.
 
     Usage:
       hesperian-make-translation-doc [--lang <code>]
@@ -21,7 +25,7 @@ const fs = require('fs');
 const path = require('path');
 const cheerio = require('cheerio');
 const Jimp = require('jimp');
-const { Document, Packer, Paragraph, TextRun, ImageRun, HeadingLevel } = require('docx');
+const { Document, Packer, Paragraph, TextRun, ImageRun, HeadingLevel, Table, TableRow, TableCell, WidthType } = require('docx');
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -36,9 +40,11 @@ const ACCORDION_ICON_PX = 64; // ~0.67 inch — accordion menu icons
 // file small (vs the source PNGs at 500–2000px, which bloated the doc ~7×).
 const EMBED_MAX_PX = 192;
 
-// Hex color matching Word's default Hyperlink character style. Used to flag
-// button-array caption text as a navigation link for translators.
-const HYPERLINK_COLOR = '0563C1';
+// The two colors authors use in their documents:
+//   link text (what a link says, to translate) — blue, underlined
+//   notes for authors, not to translate (inside [ ]) — magenta highlight
+const LINK_COLOR = '0432FF';
+const NOTE_HIGHLIGHT = 'magenta';
 
 // Matches /pages/B03-eating_well or /pages/B03-eating_well/nausea
 const PAGE_ID_RE = /^\/pages\/([A-Z]\d+)(?:-[^/]+)?(?:\/(.+))?$/;
@@ -71,18 +77,158 @@ const appConfig = JSON.parse(fs.readFileSync('app-config.json', 'utf8'));
 
 // ── Link annotation ──────────────────────────────────────────────────────────
 
+// The note for a link, without the brackets: "link to https://…",
+// "tel link to 18332212559", "WhatsApp link to 22950083733", "link to B12".
 function convertLink(href) {
+    href = (href || '').trim();
     if (!href) return null;
+    if (/^tel:/i.test(href)) {
+        return `tel link to ${href.replace(/^tel:\s*/i, '')}`;
+    }
+    if (/^mailto:/i.test(href)) {
+        return `link to ${href.replace(/^mailto:\s*/i, '')}`;
+    }
+    const wa = href.match(/^https?:\/\/(?:api\.)?wa\.me\/(\+?\d+)/i);
+    if (wa) {
+        return `WhatsApp link to ${wa[1]}`;
+    }
     if (href.startsWith('http://') || href.startsWith('https://')) {
-        return `[link to ${href}]`;
+        return `link to ${href}`;
     }
     const m = href.match(PAGE_ID_RE);
     if (m) {
-        return m[2] ? `[link to ${m[1]} > ${m[2]}]` : `[link to ${m[1]}]`;
+        return m[2] ? `link to ${m[1]} > ${m[2]}` : `link to ${m[1]}`;
     }
     // Non-ID routes like /pages/calculator
     const seg = href.replace(/^\/pages\//, '').split('/')[0];
-    return seg ? `[link to ${seg}]` : null;
+    return seg ? `link to ${seg}` : null;
+}
+
+// " [note]" as items: plain brackets, highlighted note
+function noteItems(note) {
+    return note ? [{ text: ' [' }, { text: note, note: true }, { text: ']' }] : [];
+}
+
+function linkNoteItems(href) {
+    return noteItems(convertLink(href));
+}
+
+// ── Organizations (country pages) ────────────────────────────────────────────
+//
+// Country pages list organizations by ID (<li data-org="…">); their names,
+// notes and contacts are in resources/countries/*-organizations.json.
+
+let organizations = {};
+
+function loadOrganizations(lang) {
+    const dir = path.join('www', 'locales', lang, 'resources', 'countries');
+    for (const f of ['global-organizations.json', 'local-organizations.json']) {
+        const file = path.join(dir, f);
+        if (!fs.existsSync(file)) continue;
+        try {
+            Object.assign(organizations, JSON.parse(fs.readFileSync(file, 'utf8')));
+        } catch (e) {
+            process.stderr.write(`  [warn] ${file}: ${e.message}\n`);
+        }
+    }
+}
+
+// ── Other terms (resources.js) ───────────────────────────────────────────────
+//
+// Words the app shows that are not in the pages (menus, buttons, tour steps)
+// come from www/locales/{lang}/resources/resources.js. They go in tables:
+// a page that uses some groups names them (data-resources="countryPages
+// countryInfo" on the page) and gets their table under its heading; every
+// other group is in "Other terms we need" at the end.
+
+let resourceGroups = []; // [{ key: "countryInfo", entries: [{ key, text }] }], in file order
+const claimedGroups = new Set();
+
+// resources.js is an ES module importing its neighbours without extensions,
+// so bundle it (esbuild comes with the app's vite) and evaluate the result.
+function loadResources(lang) {
+    const file = path.join('www', 'locales', lang, 'resources', 'resources.js');
+    if (!fs.existsSync(file)) return;
+    let resources;
+    try {
+        const esbuild = require('esbuild');
+        const { outputFiles } = esbuild.buildSync({
+            entryPoints: [file], bundle: true, format: 'cjs', platform: 'node', write: false, logLevel: 'silent',
+        });
+        const mod = { exports: {} };
+        new Function('module', 'exports', 'require', outputFiles[0].text)(mod, mod.exports, require);
+        resources = mod.exports.resources;
+    } catch (e) {
+        process.stderr.write(`  [warn] could not read ${file}, no "Other terms" tables: ${e.message}\n`);
+        return;
+    }
+    if (!resources) return;
+    // "common" (the library's own words) is split into its groups
+    const tops = Object.entries(resources).flatMap(([k, v]) =>
+        k === 'common' && v && typeof v === 'object' ? Object.entries(v).map(([k2, v2]) => [`common.${k2}`, v2]) : [[k, v]]);
+    resourceGroups = tops
+        .map(([key, value]) => ({ key, entries: resourceEntries(value, key) }))
+        .filter((g) => g.entries.length);
+}
+
+// The words in one group, as { key, text }. Links, URLs and non-words are left out.
+function resourceEntries(value, key) {
+    if (typeof value === 'string') {
+        const text = value.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        const leaf = key.split('.').pop();
+        if (!text || leaf === 'link' || leaf === 'url' || /^(https?:|\/|\.\/)\S*$/.test(text)) return [];
+        return [{ key, text }];
+    }
+    // a menu entry is named by its link: sidelinks[/pages/A02-country_localizations/].title
+    if (Array.isArray(value)) {
+        return value.flatMap((v, i) => resourceEntries(v, `${key}[${v && typeof v === 'object' && typeof v.link === 'string' ? v.link : i}]`));
+    }
+    if (value && typeof value === 'object') return Object.entries(value).flatMap(([k, v]) => resourceEntries(v, `${key}.${k}`));
+    return [];
+}
+
+function cell(children, width) {
+    return new TableCell({ children, width: { size: width, type: WidthType.PERCENTAGE } });
+}
+
+function termsTable(entries) {
+    const header = cliArgs.lang === 'en' ? 'Text in English to translate' : `Text to translate (${cliArgs.lang})`;
+    const rows = [
+        new TableRow({
+            tableHeader: true,
+            children: [header, 'Translated text'].map((t) => cell([new Paragraph({ children: [new TextRun({ text: t, bold: true })] })], 50)),
+        }),
+        ...entries.map((e) => new TableRow({
+            children: [
+                cell([new Paragraph({ children: itemsToRuns([{ text: e.text }, ...noteItems(e.key)]) })], 50),
+                cell([new Paragraph('')], 50),
+            ],
+        })),
+    ];
+    return new Table({ rows, width: { size: 100, type: WidthType.PERCENTAGE } });
+}
+
+// One table of the groups' words (each row names its key), after an
+// "Other terms we need" note unless the caller has its own heading
+function emitTerms(groups, out, { label = true } = {}) {
+    if (!groups.length) return;
+    if (label) out.push(new Paragraph({ children: itemsToRuns([{ text: 'Other terms we need', note: true }]) }));
+    out.push(termsTable(groups.flatMap((g) => g.entries)));
+    out.push(new Paragraph(''));
+}
+
+// The groups a page names in data-resources (and marks them as placed)
+function pageGroups($root) {
+    const keys = ($root.attr('data-resources') || '').split(/\s+/).filter(Boolean);
+    return keys.flatMap((k) => {
+        const g = resourceGroups.find((x) => x.key === k);
+        if (!g) {
+            process.stderr.write(`  [warn] data-resources: no group "${k}" in resources.js\n`);
+            return [];
+        }
+        claimedGroups.add(k);
+        return [g];
+    });
 }
 
 // ── Image cache (resized buffers) ────────────────────────────────────────────
@@ -182,52 +328,48 @@ function emitImg($el, $, out, isIcon) {
 // Items are an intermediate representation, deferred to TextRun creation so we
 // can trim whitespace at paragraph boundaries (which docx TextRun won't allow
 // after construction). Each item is one of:
-//   { text: string, bold?: bool, italics?: bool }
+//   { text: string, bold?, italics?, link?, note? }   link: link text; note: [note]
 //   { break: true }
 //   { image: ImageRun }
 
-function parseRichText($el, $) {
+// Items for one node (text or element), keeping its own formatting.
+// fmt is the formatting inherited from enclosing <strong>/<em>/<a>.
+function inlineItems(node, $, fmt = {}) {
+    if (node.type === 'text') {
+        const raw = node.data || '';
+        if (raw.includes('{{')) return [];
+        const text = raw.replace(/\s+/g, ' '); // normalize, do NOT trim — preserves joining spaces
+        return text.trim() ? [{ text, ...fmt }] : [];
+    }
+    if (node.type !== 'tag') return [];
+    const $child = $(node);
+    switch (node.name.toLowerCase()) {
+        case 'strong': case 'b':
+            return parseRichText($child, $, { ...fmt, bold: true });
+        case 'em': case 'i':
+            return parseRichText($child, $, { ...fmt, italics: true });
+        case 'a': {
+            const items = parseRichText($child, $, { ...fmt, link: true });
+            if (!items.some((i) => i.text && i.text.trim())) return [];
+            return [...items, ...linkNoteItems($child.attr('href'))];
+        }
+        case 'br':
+            return [{ break: true }];
+        case 'img': {
+            // Inline image — embed without alt text (alt is lost in inline context)
+            const run = makeImageRun($child.attr('src') || '', false);
+            return run ? [{ image: run }] : [];
+        }
+        default:
+            return parseRichText($child, $, fmt);
+    }
+}
+
+// Items for an element's contents
+function parseRichText($el, $, fmt = {}) {
     const items = [];
     $el.contents().each((_, node) => {
-        if (node.type === 'text') {
-            const raw = node.data || '';
-            if (raw.includes('{{')) return;
-            const text = raw.replace(/\s+/g, ' ');
-            if (text.trim()) items.push({ text });
-        } else if (node.type === 'tag') {
-            const $child = $(node);
-            switch (node.name.toLowerCase()) {
-                case 'strong': case 'b': {
-                    const t = $child.text();
-                    if (t.trim()) items.push({ text: t, bold: true });
-                    break;
-                }
-                case 'em': case 'i': {
-                    const t = $child.text();
-                    if (t.trim()) items.push({ text: t, italics: true });
-                    break;
-                }
-                case 'a': {
-                    const href = $child.attr('href') || '';
-                    const text = $child.text().trim();
-                    if (!text) break;
-                    const ann = convertLink(href);
-                    items.push({ text: ann ? `${text} ${ann}` : text });
-                    break;
-                }
-                case 'br':
-                    items.push({ break: true });
-                    break;
-                case 'img': {
-                    // Inline image — embed without alt text (alt is lost in inline context)
-                    const run = makeImageRun($child.attr('src') || '', false);
-                    if (run) items.push({ image: run });
-                    break;
-                }
-                default:
-                    items.push(...parseRichText($child, $));
-            }
-        }
+        items.push(...inlineItems(node, $, fmt));
     });
     return items;
 }
@@ -258,7 +400,19 @@ function itemsToRuns(items) {
         const opts = { text: item.text };
         if (item.bold) opts.bold = true;
         if (item.italics) opts.italics = true;
+        if (item.link) {
+            opts.color = LINK_COLOR;
+            opts.underline = {};
+        }
+        if (item.note) opts.highlight = NOTE_HIGHLIGHT;
         return new TextRun(opts);
+    });
+}
+
+// "Search terms: …" with the label highlighted
+function searchTermsParagraph(keywords) {
+    return new Paragraph({
+        children: itemsToRuns([{ text: 'Search terms:', note: true }, { text: ` ${keywords}` }]),
     });
 }
 
@@ -280,14 +434,12 @@ function emitAccordionItem($li, $, out) {
     if (itemTitle) {
         out.push(new Paragraph({
             heading: HeadingLevel.HEADING_3,
-            children: [new TextRun(`${itemTitle} [Accordion]`)],
+            children: itemsToRuns([{ text: itemTitle }, ...noteItems('Accordion')]),
         }));
     }
 
     const kw = ($li.attr('data-keywords') || '').trim();
-    if (kw) {
-        out.push(new Paragraph({ children: [new TextRun(`SEARCH TERMS: ${kw}`)] }));
-    }
+    if (kw) out.push(searchTermsParagraph(kw));
 
     const $content = $li.find('.accordion-item-content').first();
     if ($content.length) walk($, $content, out);
@@ -309,10 +461,7 @@ function emitListItem($li, $, out) {
 
     $li.contents().each((_, node) => {
         if (node.type === 'text') {
-            const raw = node.data || '';
-            if (raw.includes('{{')) return;
-            const text = raw.replace(/\s+/g, ' '); // normalize, do NOT trim — preserves joining spaces
-            if (text.trim()) pendingItems.push({ text });
+            pendingItems.push(...inlineItems(node, $));
         } else if (node.type === 'tag') {
             const tag = node.name.toLowerCase();
             const $child = $(node);
@@ -334,12 +483,46 @@ function emitListItem($li, $, out) {
                 }
             } else {
                 // Inline element
-                pendingItems.push(...parseRichText($child, $));
+                pendingItems.push(...inlineItems(node, $));
             }
         }
     });
 
     flushItems();
+}
+
+// ── Organization emitter (country pages) ──────────────────────────────────────
+// <li data-org="id"> → name [link], note, one line per contact. The <li>'s own
+// text, data-url and data-hide-note override the organization file for this
+// country, as in the app.
+
+function emitOrganization($li, $, out) {
+    const id = $li.attr('data-org');
+    const org = organizations[id];
+    if (!org) {
+        process.stderr.write(`  [warn] unknown organization "${id}"\n`);
+        out.push(new Paragraph({ children: itemsToRuns(noteItems(`unknown organization ${id}`)) }));
+        return;
+    }
+    const url = $li.attr('data-url') !== undefined ? $li.attr('data-url') : org.url;
+    const override = $li.text().trim();
+    const note = $li.attr('data-hide-note') !== undefined ? '' : override || org.note;
+
+    out.push(new Paragraph({
+        children: itemsToRuns([
+            { text: org.name, bold: true, link: !!url },
+            ...(url ? linkNoteItems(url) : []),
+            ...noteItems(`organization ${id}`),
+        ]),
+    }));
+    if (note) out.push(new Paragraph({ children: [new TextRun(note)] }));
+    for (const c of org.contacts || []) {
+        const items = [];
+        if (c.where) items.push({ text: `${c.where} ` });
+        if (c.label) items.push({ text: `${c.label}: ` });
+        items.push({ text: c.text || c.href, link: true }, ...linkNoteItems(c.href));
+        out.push(new Paragraph({ children: itemsToRuns(items) }));
+    }
 }
 
 // ── Main walker ───────────────────────────────────────────────────────────────
@@ -358,8 +541,7 @@ function walk($, $node, out) {
         if (node.type === 'text') {
             const raw = node.data || '';
             if (raw.includes('{{')) { flushInline(); return; }
-            const text = raw.replace(/\s+/g, ' '); // normalize, do NOT trim — preserves joining spaces
-            if (text.trim()) pendingItems.push({ text });
+            pendingItems.push(...inlineItems(node, $));
             return;
         }
         if (node.type !== 'tag') return;
@@ -374,7 +556,7 @@ function walk($, $node, out) {
 
         // Inline elements: collect into pending buffer
         if (!BLOCK_TAGS.has(tag)) {
-            pendingItems.push(...parseRichText($el, $));
+            pendingItems.push(...inlineItems(node, $));
             return;
         }
 
@@ -392,21 +574,12 @@ function walk($, $node, out) {
                 const imgSrc = $a.find('img').attr('src');
                 const caption = $a.find('.caption').text().trim();
                 const href = $a.attr('href') || '';
-                const ann = convertLink(href);
 
                 const children = [];
                 const imgRun = imgSrc ? makeImageRun(imgSrc, false) : null;
                 if (imgRun) children.push(imgRun);
-                if (caption) {
-                    children.push(new TextRun({
-                        text: imgRun ? ` ${caption}` : caption,
-                        color: HYPERLINK_COLOR,
-                        underline: {},
-                    }));
-                }
-                if (ann) {
-                    children.push(new TextRun(` ${ann}`));
-                }
+                const items = caption ? [{ text: imgRun ? ` ${caption}` : caption, link: true }] : [];
+                children.push(...itemsToRuns([...items, ...linkNoteItems(href)]));
                 if (children.length > 0) {
                     out.push(new Paragraph({
                         children,
@@ -422,6 +595,33 @@ function walk($, $node, out) {
             $el.find('> ul > li.accordion-item').each((_, li) => {
                 emitAccordionItem($(li), $, out);
             });
+            return;
+        }
+
+        // A searchable part of a page with its own heading (a country on the
+        // country page): heading, then its search terms, then the rest
+        if ($el.attr('data-section') && $el.children('h2').length) {
+            const $h = $el.children('h2').first();
+            const heading = paragraphFromItems(parseRichText($h, $), { heading: HeadingLevel.HEADING_3 });
+            if (heading) out.push(heading);
+            const kw = ($el.attr('data-keywords') || '').trim();
+            if (kw) out.push(searchTermsParagraph(kw));
+            const $rest = $el.clone();
+            $rest.children('h2').first().remove();
+            walk($, $rest, out);
+            return;
+        }
+
+        // Organizations listed by ID (country pages)
+        if (tag === 'ul' && $el.attr('data-role') === 'orgs') {
+            $el.children('li[data-org]').each((_, li) => emitOrganization($(li), $, out));
+            return;
+        }
+
+        // Headings inside the page content
+        if (/^h[1-5]$/.test(tag)) {
+            const para = paragraphFromItems(parseRichText($el, $, { bold: true }));
+            if (para) out.push(para);
             return;
         }
 
@@ -497,10 +697,11 @@ function emitPage(pageMeta, out) {
         heading: HeadingLevel.HEADING_2,
         children: [new TextRun(heading)],
     }));
+    // the file authors edit
+    out.push(new Paragraph({ children: itemsToRuns([{ text: pageMeta.filename, note: true }]) }));
 
-    if (keywords) {
-        out.push(new Paragraph({ children: [new TextRun(`SEARCH TERMS: ${keywords}`)] }));
-    }
+    if (keywords) out.push(searchTermsParagraph(keywords));
+    emitTerms(pageGroups($root), out);
 
     const $content = $root.find('.searchbar-hide-on-search').first();
     if ($content.length) walk($, $content, out);
@@ -529,6 +730,8 @@ function loadPages(lang) {
 async function main() {
     const lang = cliArgs.lang;
     const pages = loadPages(lang);
+    loadOrganizations(lang);
+    loadResources(lang);
     console.log(`Generating translation document for: ${appConfig.description} v${appConfig.version} [${lang}]`);
     console.log(`Resizing images...`);
     await preloadImages(pages);
@@ -550,6 +753,14 @@ async function main() {
             process.stdout.write(` ERROR: ${e.message}\n`);
             console.error(e.stack);
         }
+    }
+
+    // Words from resources.js that no page claimed
+    const rest = resourceGroups.filter((g) => !claimedGroups.has(g.key));
+    if (rest.length) {
+        out.push(new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun('Other terms we need')] }));
+        out.push(new Paragraph({ children: itemsToRuns([{ text: 'resources/resources.js', note: true }]) }));
+        emitTerms(rest, out, { label: false });
     }
 
     const doc = new Document({
